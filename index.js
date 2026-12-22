@@ -6,6 +6,7 @@ const {
   EmbedBuilder,
   SlashCommandBuilder,
   ChannelType,
+  MessageFlags,
   REST,
   Routes,
   ActivityType,
@@ -242,6 +243,48 @@ async function syncCombo67Reaction(message) {
   applySnapshot(message.guild.id, 'reactions', targetId, hash, comboIso, 0);
 }
 
+const BACKFILLABLE_TYPES = new Set([
+  ChannelType.GuildText,
+  ChannelType.GuildVoice,
+  ChannelType.GuildStageVoice,
+]);
+
+function getBackfillableChannels(guild) {
+  return [...guild.channels.cache.values()].filter((ch) => {
+    if (!ch || !BACKFILLABLE_TYPES.has(ch.type)) return false;
+    const me = guild.members.me;
+    if (!me) return false;
+    const perms = ch.permissionsFor(me);
+    return Boolean(perms?.has('ViewChannel') && perms?.has('ReadMessageHistory'));
+  });
+}
+
+async function backfillChannel(ch, maxMsgs, onBatch) {
+  let before;
+  let fetchedTotal = 0;
+
+  while (fetchedTotal < maxMsgs) {
+    const limit = Math.min(100, maxMsgs - fetchedTotal);
+    const batch = await ch.messages.fetch({ limit, before });
+    if (!batch.size) break;
+
+    for (const [, m] of batch) {
+      await processMessage(m);
+      if (typeof syncCombo67Reaction === 'function') {
+        await syncCombo67Reaction(m);
+      }
+      fetchedTotal++;
+      if (fetchedTotal >= maxMsgs) break;
+    }
+
+    before = batch.last().id;
+    if (onBatch) onBatch(fetchedTotal);
+    await new Promise((r) => setTimeout(r, 800));
+  }
+
+  return fetchedTotal;
+}
+
 client.once('clientReady', async () => {
   const commands = [
     new SlashCommandBuilder().setName('stats67').setDescription('Mostra il conteggio 67'),
@@ -254,6 +297,16 @@ client.once('clientReady', async () => {
       .setDescription('Scansiona i messaggi storici del canale corrente')
       .addIntegerOption((o) =>
         o.setName('limit').setDescription('Max messaggi (100-50000)').setMinValue(100).setMaxValue(50000)
+      ),
+    new SlashCommandBuilder()
+      .setName('megabackfill')
+      .setDescription('Scansiona tutti i canali testuali e vocali del server')
+      .addIntegerOption((o) =>
+        o
+          .setName('limit_per_channel')
+          .setDescription('Max messaggi per canale (100-50000)')
+          .setMinValue(100)
+          .setMaxValue(50000)
       ),
   ].map((c) => c.toJSON());
 
@@ -330,6 +383,47 @@ client.on('interactionCreate', async (interaction) => {
     await updatePresence();
     await refreshBoard(interaction.guild);
     await interaction.editReply(`Backfill completato su ${fetchedTotal} messaggi.`);
+  } else if (interaction.commandName === 'megabackfill') {
+    const maxPerChannel = interaction.options.getInteger('limit_per_channel') || 2000;
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+    const guild = interaction.guild;
+    if (!guild) {
+      return interaction.editReply('Comando disponibile solo in un server.');
+    }
+
+    await guild.channels.fetch();
+    const channels = getBackfillableChannels(guild);
+
+    if (!channels.length) {
+      return interaction.editReply('Nessun canale accessibile trovato.');
+    }
+
+    let totalMessages = 0;
+    let scannedChannels = 0;
+    const errors = [];
+
+    for (const ch of channels) {
+      try {
+        const count = await backfillChannel(ch, maxPerChannel);
+        totalMessages += count;
+        scannedChannels++;
+      } catch (err) {
+        errors.push(`#${ch.name}: ${err?.message || 'errore'}`);
+      }
+    }
+
+    await updatePresence();
+    await refreshBoard(guild);
+
+    let summary =
+      `Megabackfill completato: **${totalMessages.toLocaleString()}** messaggi su ` +
+      `**${scannedChannels}/${channels.length}** canali (inclusi vocali).`;
+    if (errors.length) {
+      summary += `\nErrori parziali (${errors.length}): ${errors.slice(0, 5).join(', ')}`;
+    }
+
+    await interaction.editReply(summary);
   }
 });
 
