@@ -1,0 +1,233 @@
+require('dotenv').config();
+const {
+  Client,
+  GatewayIntentBits,
+  Partials,
+  EmbedBuilder,
+  SlashCommandBuilder,
+  ChannelType,
+  REST,
+  Routes,
+  ActivityType,
+} = require('discord.js');
+const {
+  setCategoryExact,
+  applySnapshot,
+  getGuildSummary,
+  getGlobalGrandTotal,
+  setBoard,
+  getBoard,
+} = require('./db');
+const { count67Split, hashText, analyzeMedia } = require('./ocr');
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildMessageReactions,
+    GatewayIntentBits.GuildMembers,
+  ],
+  partials: [Partials.Message, Partials.Channel, Partials.Reaction],
+});
+
+function buildBoardEmbed(guild) {
+  const s = getGuildSummary(guild.id);
+  const fmt = (k) => `Isolato: **${s.byCat[k].isolated}** | Incluso: **${s.byCat[k].embedded}**`;
+  return new EmbedBuilder()
+    .setTitle(`Bacheca 67 — ${guild.name}`)
+    .setDescription(
+      `Totale complessivo: **${s.grandTotal}** (Isolati: **${s.isoTotal}** · Inclusi: **${s.embTotal}**)`
+    )
+    .addFields(
+      { name: 'Messaggi', value: fmt('messages'), inline: false },
+      { name: 'Reazioni', value: fmt('reactions'), inline: false },
+      { name: 'Canali / Descrizioni', value: fmt('channels'), inline: false },
+      { name: 'Profili', value: fmt('profiles'), inline: false },
+      { name: 'GIF / Foto / OCR', value: fmt('media'), inline: false }
+    )
+    .setTimestamp();
+}
+
+async function updatePresence() {
+  const total = getGlobalGrandTotal();
+  client.user?.setPresence({
+    activities: [{ name: `${total} totali 67`, type: ActivityType.Watching }],
+    status: 'online',
+  });
+}
+
+async function refreshBoard(guild) {
+  const board = getBoard(guild.id);
+  if (!board) return;
+  try {
+    const ch = await client.channels.fetch(board.channel_id);
+    const msg = await ch.messages.fetch(board.message_id);
+    await msg.edit({ embeds: [buildBoardEmbed(guild)] });
+  } catch {
+    // messaggio o canale rimosso
+  }
+}
+
+async function processMessage(message) {
+  if (!message.guild || message.author?.bot) return;
+  if (message.partial) {
+    try { await message.fetch(); } catch { return; }
+  }
+
+  const content = message.content || '';
+  const msgSplit = count67Split(content);
+  applySnapshot(
+    message.guild.id,
+    'messages',
+    message.id,
+    hashText(content),
+    msgSplit.isolated,
+    msgSplit.embedded
+  );
+
+  let mIso = 0;
+  let mEmb = 0;
+  const mediaParts = [];
+
+  for (const [, att] of message.attachments) {
+    const r = await analyzeMedia(att.url, att.name || '');
+    mIso += r.isolated;
+    mEmb += r.embedded;
+    mediaParts.push(att.url);
+  }
+  for (const emb of message.embeds) {
+    const t = count67Split(`${emb.title || ''} ${emb.description || ''}`);
+    mIso += t.isolated;
+    mEmb += t.embedded;
+    for (const u of [emb.image?.url, emb.thumbnail?.url, emb.video?.url].filter(Boolean)) {
+      const r = await analyzeMedia(u);
+      mIso += r.isolated;
+      mEmb += r.embedded;
+      mediaParts.push(u);
+    }
+  }
+
+  if (mediaParts.length || mIso || mEmb) {
+    applySnapshot(
+      message.guild.id,
+      'media',
+      message.id,
+      hashText(mediaParts.join('|')),
+      mIso,
+      mEmb
+    );
+  }
+}
+
+async function scanStructure(guild) {
+  const channels = await guild.channels.fetch();
+  let cIso = 0, cEmb = 0;
+  for (const [, ch] of channels) {
+    if (!ch) continue;
+    const r = count67Split(`${ch.name} ${ch.topic || ''}`);
+    cIso += r.isolated;
+    cEmb += r.embedded;
+  }
+  setCategoryExact(guild.id, 'channels', cIso, cEmb);
+
+  const members = await guild.members.fetch();
+  let pIso = 0, pEmb = 0;
+  for (const [, m] of members) {
+    const r = count67Split(`${m.user.username} ${m.user.globalName || ''} ${m.nickname || ''}`);
+    pIso += r.isolated;
+    pEmb += r.embedded;
+  }
+  setCategoryExact(guild.id, 'profiles', pIso, pEmb);
+}
+
+client.once('clientReady', async () => {
+  const commands = [
+    new SlashCommandBuilder().setName('stats67').setDescription('Mostra il conteggio 67'),
+    new SlashCommandBuilder().setName('scan67').setDescription('Ricalcola canali e profili'),
+    new SlashCommandBuilder()
+      .setName('setupboard')
+      .setDescription('Crea/aggiorna la bacheca automatica in questo canale'),
+    new SlashCommandBuilder()
+      .setName('backfill67')
+      .setDescription('Scansiona i messaggi storici del canale corrente')
+      .addIntegerOption((o) =>
+        o.setName('limit').setDescription('Max messaggi (100-2000)').setMinValue(100).setMaxValue(2000)
+      ),
+  ].map((c) => c.toJSON());
+
+  const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
+  await rest.put(Routes.applicationCommands(process.env.CLIENT_ID), { body: commands });
+
+  for (const [, g] of client.guilds.cache) await scanStructure(g);
+  await updatePresence();
+
+  setInterval(async () => {
+    for (const [, g] of client.guilds.cache) await refreshBoard(g);
+    await updatePresence();
+  }, 5 * 60 * 1000);
+});
+
+client.on('messageCreate', async (m) => {
+  await processMessage(m);
+  await updatePresence();
+});
+
+client.on('messageUpdate', async (_oldM, newM) => {
+  await processMessage(newM);
+  await updatePresence();
+});
+
+client.on('messageReactionAdd', async (reaction, user) => {
+  if (user?.bot) return;
+  if (reaction.partial) { try { await reaction.fetch(); } catch { return; } }
+  const guild = reaction.message.guild;
+  if (!guild) return;
+  const r = count67Split(reaction.emoji.name || '');
+  const targetId = `${reaction.message.id}:${reaction.emoji.id || reaction.emoji.name}:${user.id}`;
+  applySnapshot(guild.id, 'reactions', targetId, '1', r.isolated, r.embedded);
+  await updatePresence();
+});
+
+client.on('interactionCreate', async (interaction) => {
+  if (!interaction.isChatInputCommand()) return;
+
+  if (interaction.commandName === 'stats67') {
+    await interaction.reply({ embeds: [buildBoardEmbed(interaction.guild)] });
+  } else if (interaction.commandName === 'scan67') {
+    await interaction.deferReply();
+    await scanStructure(interaction.guild);
+    await updatePresence();
+    await interaction.editReply('Canali e profili aggiornati.');
+  } else if (interaction.commandName === 'setupboard') {
+    await interaction.deferReply({ ephemeral: true });
+    const msg = await interaction.channel.send({ embeds: [buildBoardEmbed(interaction.guild)] });
+    setBoard(interaction.guild.id, interaction.channel.id, msg.id);
+    await interaction.editReply('Bacheca impostata: si aggiornerà ogni 5 minuti.');
+  } else if (interaction.commandName === 'backfill67') {
+    const maxMsgs = interaction.options.getInteger('limit') || 500;
+    await interaction.deferReply();
+    const ch = interaction.channel;
+    if (!ch || ch.type !== ChannelType.GuildText) {
+      return interaction.editReply('Usa questo comando in un canale testuale.');
+    }
+    let before;
+    let fetchedTotal = 0;
+    while (fetchedTotal < maxMsgs) {
+      const batch = await ch.messages.fetch({ limit: 100, before });
+      if (!batch.size) break;
+      for (const [, m] of batch) {
+        await processMessage(m);
+        fetchedTotal++;
+        if (fetchedTotal >= maxMsgs) break;
+      }
+      before = batch.last().id;
+      await new Promise((r) => setTimeout(r, 800));
+    }
+    await updatePresence();
+    await refreshBoard(interaction.guild);
+    await interaction.editReply(`Backfill completato su ${fetchedTotal} messaggi.`);
+  }
+});
+
+client.login(process.env.DISCORD_TOKEN);
