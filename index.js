@@ -33,20 +33,64 @@ const client = new Client({
 
 function buildBoardEmbed(guild) {
   const s = getGuildSummary(guild.id);
-  const fmt = (k) => `Isolato: **${s.byCat[k].isolated}** | Incluso: **${s.byCat[k].embedded}**`;
-  return new EmbedBuilder()
-    .setTitle(`Bacheca 67 — ${guild.name}`)
+  
+  // Calcolo percentuali per rendere visivamente l'impatto di "67 esatto" vs "incluso"
+  const total = s.grandTotal || 1;
+  const isoPct = Math.round((s.isoTotal / total) * 100);
+  const embPct = Math.round((s.embTotal / total) * 100);
+
+  // Barra di avanzamento grafica (10 blocchi)
+  const barLength = 10;
+  const isoBlocks = Math.round((s.isoTotal / total) * barLength);
+  const embBlocks = barLength - isoBlocks;
+  const progressBar = '🟦'.repeat(isoBlocks) + '🔸'.repeat(embBlocks);
+
+  const embed = new EmbedBuilder()
+    .setTitle(`📊 Registro Statistiche • ${guild.name}`)
     .setDescription(
-      `Totale complessivo: **${s.grandTotal}** (Isolati: **${s.isoTotal}** · Inclusi: **${s.embTotal}**)`
+      `||*Ogni 67 presente nel server, scovato e catalogato*||\n\n` +
+      `🏆 **CONTEGGIO TOTALE: \`${s.grandTotal.toLocaleString()}\`**\n` +
+      `━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+      `🔢 **Solo "67" (Numero Esatto):** \`${s.isoTotal.toLocaleString()}\` (${isoPct}%)\n` +
+      `🔗 **Nei testi / Altri numeri:** \`${s.embTotal.toLocaleString()}\` (${embPct}%)\n` +
+      `\`[${progressBar}]\`\n`
     )
     .addFields(
-      { name: 'Messaggi', value: fmt('messages'), inline: false },
-      { name: 'Reazioni', value: fmt('reactions'), inline: false },
-      { name: 'Canali / Descrizioni', value: fmt('channels'), inline: false },
-      { name: 'Profili', value: fmt('profiles'), inline: false },
-      { name: 'GIF / Foto / OCR', value: fmt('media'), inline: false }
+      {
+        name: '💬 Messaggi in Chat',
+        value: `└ 🔢 Esatti: **${s.byCat.messages.isolated}** · 🔗 Inclusi: **${s.byCat.messages.embedded}**`,
+        inline: false
+      },
+      {
+        name: '🎭 Reazioni ed Emoji',
+        value: `└ 🔢 Esatti: **${s.byCat.reactions.isolated}** · 🔗 Inclusi: **${s.byCat.reactions.embedded}**`,
+        inline: false
+      },
+      {
+        name: '📁 Canali & Descrizioni',
+        value: `└ 🔢 Esatti: **${s.byCat.channels.isolated}** · 🔗 Inclusi: **${s.byCat.channels.embedded}**`,
+        inline: false
+      },
+      {
+        name: '👤 Profili, Nickname & Bio',
+        value: `└ 🔢 Esatti: **${s.byCat.profiles.isolated}** · 🔗 Inclusi: **${s.byCat.profiles.embedded}**`,
+        inline: false
+      },
+      {
+        name: '🖼️ Foto, GIF & Riconoscimento Media',
+        value: `└ 🔢 Esatti: **${s.byCat.media.isolated}** · 🔗 Inclusi: **${s.byCat.media.embedded}**`,
+        inline: false
+      }
     )
+    .setColor('#3498db') // Bel blu/ciano elettrico coordinato
+    .setThumbnail(guild.iconURL({ dynamic: true }) || null)
+    .setFooter({ 
+      text: `🤖 67-Counter • Aggiornato automaticamente ogni 5 min • Usa /stats67 per i dettagli`, 
+      iconURL: client.user.displayAvatarURL() 
+    })
     .setTimestamp();
+
+  return embed;
 }
 
 async function updatePresence() {
