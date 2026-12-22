@@ -28,7 +28,7 @@ const client = new Client({
     GatewayIntentBits.GuildMessageReactions,
     GatewayIntentBits.GuildMembers,
   ],
-  partials: [Partials.Message, Partials.Channel, Partials.Reaction],
+  partials: [Partials.Message, Partials.Channel, Partials.Reaction, Partials.User],
 });
 
 function buildBoardEmbed(guild) {
@@ -185,6 +185,63 @@ async function scanStructure(guild) {
   setCategoryExact(guild.id, 'profiles', pIso, pEmb);
 }
 
+const SIX_EMOJIS = new Set(['6️⃣', '6']);
+const SEVEN_EMOJIS = new Set(['7️⃣', '7']);
+
+function isSixEmoji(emoji) {
+  const name = (emoji?.name || '').trim();
+  return SIX_EMOJIS.has(name) || name === 'keycap_6';
+}
+
+function isSevenEmoji(emoji) {
+  const name = (emoji?.name || '').trim();
+  return SEVEN_EMOJIS.has(name) || name === 'keycap_7';
+}
+
+async function syncSingleReaction(reaction, user, remove = false) {
+  if (user?.bot) return;
+  if (reaction.partial) {
+    try { await reaction.fetch(); } catch { return; }
+  }
+  const message = reaction.message;
+  const guild = message.guild;
+  if (!guild) return;
+
+  const emojiName = reaction.emoji.name || '';
+  const r = count67Split(emojiName);
+  const targetId = `${message.id}:${reaction.emoji.id || emojiName}:${user.id}`;
+  const iso = remove ? 0 : r.isolated;
+  const emb = remove ? 0 : r.embedded;
+  const hash = hashText(`${remove ? 'removed' : 'added'}:${iso}:${emb}`);
+
+  applySnapshot(guild.id, 'reactions', targetId, hash, iso, emb);
+}
+
+async function syncCombo67Reaction(message) {
+  if (!message?.guild) return;
+  if (message.partial) {
+    try { await message.fetch(); } catch { return; }
+  }
+
+  let hasSix = false;
+  let hasSeven = false;
+
+  for (const [, reaction] of message.reactions.cache) {
+    if (reaction.partial) {
+      try { await reaction.fetch(); } catch { continue; }
+    }
+    if ((reaction.count || 0) <= 0) continue;
+    if (isSixEmoji(reaction.emoji)) hasSix = true;
+    if (isSevenEmoji(reaction.emoji)) hasSeven = true;
+  }
+
+  const comboIso = hasSix && hasSeven ? 1 : 0;
+  const targetId = `combo67:${message.id}`;
+  const hash = hashText(`${hasSix ? 1 : 0}:${hasSeven ? 1 : 0}`);
+
+  applySnapshot(message.guild.id, 'reactions', targetId, hash, comboIso, 0);
+}
+
 client.once('clientReady', async () => {
   const commands = [
     new SlashCommandBuilder().setName('stats67').setDescription('Mostra il conteggio 67'),
@@ -196,7 +253,7 @@ client.once('clientReady', async () => {
       .setName('backfill67')
       .setDescription('Scansiona i messaggi storici del canale corrente')
       .addIntegerOption((o) =>
-        o.setName('limit').setDescription('Max messaggi (100-2000)').setMinValue(100).setMaxValue(2000)
+        o.setName('limit').setDescription('Max messaggi (100-50000)').setMinValue(100).setMaxValue(50000)
       ),
   ].map((c) => c.toJSON());
 
@@ -223,13 +280,14 @@ client.on('messageUpdate', async (_oldM, newM) => {
 });
 
 client.on('messageReactionAdd', async (reaction, user) => {
-  if (user?.bot) return;
-  if (reaction.partial) { try { await reaction.fetch(); } catch { return; } }
-  const guild = reaction.message.guild;
-  if (!guild) return;
-  const r = count67Split(reaction.emoji.name || '');
-  const targetId = `${reaction.message.id}:${reaction.emoji.id || reaction.emoji.name}:${user.id}`;
-  applySnapshot(guild.id, 'reactions', targetId, '1', r.isolated, r.embedded);
+  await syncSingleReaction(reaction, user, false);
+  await syncCombo67Reaction(reaction.message);
+  await updatePresence();
+});
+
+client.on('messageReactionRemove', async (reaction, user) => {
+  await syncSingleReaction(reaction, user, true);
+  await syncCombo67Reaction(reaction.message);
   await updatePresence();
 });
 
@@ -262,6 +320,7 @@ client.on('interactionCreate', async (interaction) => {
       if (!batch.size) break;
       for (const [, m] of batch) {
         await processMessage(m);
+        await syncCombo67Reaction(m);
         fetchedTotal++;
         if (fetchedTotal >= maxMsgs) break;
       }
